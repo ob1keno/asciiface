@@ -3,13 +3,14 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>ASCII Face</title>
+<title>ASCII Face — Depth Color</title>
 <style>
   html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden;font-family:monospace}
   #canvas{display:block;width:100vw;height:100vh}
   #hud{
     position:fixed;left:8px;top:8px;color:#0f0;font-size:11px;
-    text-shadow:0 0 4px #0f0;pointer-events:none;opacity:.8;line-height:1.3
+    text-shadow:0 0 4px #0f0;pointer-events:none;opacity:.8;line-height:1.3;
+    font-family:monospace;z-index:5
   }
   #start{
     position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
@@ -42,7 +43,7 @@ const ctx = canvas.getContext('2d');
 const hud = document.getElementById('hud');
 
 let W, H, CELL;
-const CHARS = " .:-=+*#%@";
+const CHARS = " .'`^\",:;Il!i><~+_-?][}{1)(|\\/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$";
 let video, landmarker;
 let lastTime = -1;
 let faceData = null;
@@ -51,7 +52,7 @@ let faceData = null;
 function resize() {
   W = canvas.width = window.innerWidth;
   H = canvas.height = window.innerHeight;
-  CELL = W < 500 ? 10 : 8;  // крупнее на телефоне
+  CELL = W < 500 ? 8 : 6;   // на телефоне 8, на десктопе 6
 }
 window.addEventListener('resize', resize);
 resize();
@@ -81,27 +82,63 @@ async function initLandmarker() {
     },
     runningMode: "VIDEO",
     numFaces: 1,
-    outputFaceBlendshapes: true,
-    outputFacialTransformationMatrixes: false
+    outputFaceBlendshapes: true
   });
 }
 
 // ---------- 4. Индексы ключевых точек ----------
-const LEFT_EYE = [33, 133, 159, 145];
-const RIGHT_EYE = [362, 263, 386, 374];
+const LEFT_EYE_FULL = [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246];
+const RIGHT_EYE_FULL = [362, 382, 381, 380, 374, 373, 390, 249, 263, 466, 388, 387, 386, 385, 384, 398];
+const LEFT_EYEBROW = [70, 63, 105, 66, 107, 55, 65, 52, 53, 46];
+const RIGHT_EYEBROW = [300, 293, 334, 296, 336, 285, 295, 282, 283, 276];
+const NOSE = [1, 2, 98, 327, 168, 6, 197, 195, 5, 4, 45, 220, 115, 48, 275, 440, 344, 278];
+const LIPS_OUTER = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 409, 270, 269, 267, 0, 37, 39, 40, 185];
+const LIPS_INNER = [78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308, 415, 310, 311, 312, 13, 82, 81, 80, 191];
 const MOUTH_OUTER = [61, 291, 0, 17, 13, 14, 78, 308];
 const FACE_OVAL = [10, 338, 297, 332, 284, 251, 389, 356, 454,
                    323, 361, 288, 397, 365, 379, 378, 400,
                    377, 152, 148, 176, 149, 150, 136, 172,
                    58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109];
 
-function smooth(prev, next, k = 0.35) {
-  return prev == null ? next : prev + (next - prev) * k;
+// ---------- 5. Цвет по глубине ----------
+// z у MediaPipe: отрицательный = ближе к камере, положительный = дальше
+// Нормализуем z в диапазон [0..1], где 1 = ближе всего
+function depthToColor(z, minZ, maxZ) {
+  // на всякий случай инвертируем: ближе = больше
+  let t = (z - minZ) / (maxZ - minZ + 1e-6);
+  t = Math.max(0, Math.min(1, 1 - t)); // 1 = ближе, 0 = дальше
+
+  // Градиент: далёкий = синий, средний = зелёный/жёлтый, близкий = красный/белый
+  // Хотим: 0 -> #0044ff (синий), 0.5 -> #00ff88 (зелёный), 1 -> #ff3300 (красный)
+  let r, g, b;
+  if (t < 0.5) {
+    const k = t / 0.5;            // 0..1
+    r = 0;
+    g = 0 + k * 255;              // 0 → 255
+    b = 255 - k * 100;            // 255 → 155
+  } else {
+    const k = (t - 0.5) / 0.5;    // 0..1
+    r = 0 + k * 255;              // 0 → 255
+    g = 255 - k * 50;             // 255 → 205
+    b = 155 - k * 155;            // 155 → 0
+  }
+  // Яркость также растёт с глубиной (ближе = ярче)
+  const bright = 0.55 + 0.45 * t;
+  return `rgb(${Math.round(r*bright)},${Math.round(g*bright)},${Math.round(b*bright)})`;
 }
 
-// ---------- 5. Отрисовка ASCII ----------
+// Предварительно считаем min/max z по всем 478 точкам
+function computeZRange(landmarks) {
+  let minZ = Infinity, maxZ = -Infinity;
+  for (const p of landmarks) {
+    if (p.z < minZ) minZ = p.z;
+    if (p.z > maxZ) maxZ = p.z;
+  }
+  return { minZ, maxZ };
+}
+
+// ---------- 6. Отрисовка ASCII ----------
 function drawAscii() {
-  // фон
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, W, H);
 
@@ -110,7 +147,6 @@ function drawAscii() {
   const vw = video.videoWidth, vh = video.videoHeight;
   if (!vw || !vh) return;
 
-  // пропорции: видео 3:4, экран вертикальный
   const aspect = vw / vh;
   const screenAspect = W / H;
   let drawW, drawH;
@@ -122,7 +158,6 @@ function drawAscii() {
   const cols = Math.ceil(drawW / CELL);
   const rows = Math.ceil(drawH / CELL);
 
-  // временный canvas для выборки пикселей видео
   if (!drawAscii._tmp) {
     drawAscii._tmp = document.createElement('canvas');
     drawAscii._tctx = drawAscii._tmp.getContext('2d', { willReadFrequently: true });
@@ -132,7 +167,6 @@ function drawAscii() {
     tmp.width = cols; tmp.height = rows;
   }
   const tctx = drawAscii._tctx;
-  // зеркалим по X (селфи)
   tctx.save();
   tctx.scale(-1, 1);
   tctx.drawImage(video, -cols, 0, cols, rows);
@@ -140,8 +174,17 @@ function drawAscii() {
 
   const img = tctx.getImageData(0, 0, cols, rows).data;
 
-  // готовим матрицу символов
+  // Готовим сетку символов и цветов
   const grid = new Array(rows * cols);
+  const colors = new Array(rows * cols);
+
+  // Цвет по умолчанию (если лица нет) — зелёный
+  const defaultColor = '#00ff44';
+
+  // Z-диапазон лица, если есть
+  let zRange = null;
+  if (faceData) zRange = computeZRange(faceData.landmarks);
+
   for (let y = 0; y < rows; y++) {
     for (let x = 0; x < cols; x++) {
       const i = (y * cols + x) * 4;
@@ -149,26 +192,23 @@ function drawAscii() {
       const lum = (0.299*r + 0.587*g + 0.114*b) / 255;
       const idx = Math.min(CHARS.length - 1, Math.floor(lum * CHARS.length));
       grid[y * cols + x] = CHARS[idx];
+      colors[y * cols + x] = defaultColor;
     }
   }
 
-  // ---------- 6. Замена глаз / рта / овала ----------
+  // ---------- 7. Детали лица + цвет по глубине ----------
   if (faceData) {
     const { landmarks, blendshapes } = faceData;
-
-    // blendshapes
     const bs = {};
     for (const c of blendshapes.categories) bs[c.categoryName] = c.score;
 
     const jawOpen   = bs.jawOpen   || 0;
     const blinkL    = bs.eyeBlinkLeft  || 0;
     const blinkR    = bs.eyeBlinkRight || 0;
-    const smile     = (bs.mouthSmileLeft || 0 + bs.mouthSmileRight || 0) / 2;
+    const smile     = ((bs.mouthSmileLeft || 0) + (bs.mouthSmileRight || 0)) / 2;
 
-    // переводим нормализованные координаты в индексы сетки
-    // ВАЖНО: landmarks уже в системе исходного видео (не зеркального), а сетка зеркальна — поэтому x → 1-x
     const toCell = (p) => {
-      const nx = 1 - p.x;         // зеркало
+      const nx = 1 - p.x;
       const ny = p.y;
       return {
         cx: Math.floor(nx * cols),
@@ -176,92 +216,80 @@ function drawAscii() {
       };
     };
 
-    // --- Глаза ---
-    function paintEye(ids, blink) {
-      let minX=1e9, maxX=-1e9, minY=1e9, maxY=-1e9;
-      for (const id of ids) {
-        const p = landmarks[id];
-        const { cx, cy } = toCell(p);
-        minX = Math.min(minX, cx); maxX = Math.max(maxX, cx);
-        minY = Math.min(minY, cy); maxY = Math.max(maxY, cy);
-      }
-      const w = Math.max(1, maxX - minX);
-      const h = Math.max(1, maxY - minY);
-      const ch = blink > 0.5 ? '-' : '@';
-      for (let y = minY; y <= maxY; y++) {
-        for (let x = minX; x <= maxX; x++) {
-          if (x<0||x>=cols||y<0||y>=rows) continue;
-          // простая форма ромба
-          const dx = Math.abs(x - (minX + maxX) / 2) / (w/2 + 0.001);
-          const dy = Math.abs(y - (minY + maxY) / 2) / (h/2 + 0.001);
-          if (dx + dy <= 1.1) grid[y*cols + x] = ch;
-        }
+    // Универсальная функция: красит точку нужным символом и цветом по глубине
+    function paintPoint(id, ch, forceColor) {
+      const p = landmarks[id];
+      const { cx, cy } = toCell(p);
+      if (cx < 0 || cx >= cols || cy < 0 || cy >= rows) return;
+      grid[cy * cols + cx] = ch;
+      if (forceColor) {
+        colors[cy * cols + cx] = forceColor;
+      } else if (zRange) {
+        colors[cy * cols + cx] = depthToColor(p.z, zRange.minZ, zRange.maxZ);
       }
     }
-    paintEye(LEFT_EYE,  blinkL);
-    paintEye(RIGHT_EYE, blinkR);
 
-    // --- Рот ---
-    if (jawOpen > 0.15) {
-      let minX=1e9, maxX=-1e9, minY=1e9, maxY=-1e9;
-      for (const id of MOUTH_OUTER) {
-        const p = landmarks[id];
-        const { cx, cy } = toCell(p);
-        minX = Math.min(minX, cx); maxX = Math.max(maxX, cx);
-        minY = Math.min(minY, cy); maxY = Math.max(maxY, cy);
-      }
-      const w = maxX - minX, h = maxY - minY;
-      for (let y = minY; y <= maxY; y++) {
-        for (let x = minX; x <= maxX; x++) {
-          if (x<0||x>=cols||y<0||y>=rows) continue;
-          const dx = Math.abs(x - (minX+maxX)/2) / (w/2+0.001);
-          const dy = Math.abs(y - (minY+maxY)/2) / (h/2+0.001);
-          if (dx + dy <= 1.0) {
-            // открытый рот: символ зависит от степени открытия
-            grid[y*cols + x] = jawOpen > 0.6 ? 'O' : 'o';
-          }
-        }
-      }
-    } else if (smile > 0.4) {
-      // улыбка — рисуем дугу
+    // Контур овала лица — тонкие точки, цвет по глубине
+    for (const id of FACE_OVAL) paintPoint(id, '.');
+
+    // Брови
+    for (const id of LEFT_EYEBROW)  paintPoint(id, '~');
+    for (const id of RIGHT_EYEBROW) paintPoint(id, '~');
+
+    // Нос
+    for (const id of NOSE) paintPoint(id, '^');
+
+    // Глаза: полный контур
+    const eyeColorL = blinkL > 0.5 ? '#ffaa00' : '#00ffff';
+    const eyeColorR = blinkR > 0.5 ? '#ffaa00' : '#00ffff';
+    const eyeChL = blinkL > 0.5 ? '-' : 'o';
+    const eyeChR = blinkR > 0.5 ? '-' : 'o';
+    for (const id of LEFT_EYE_FULL)  paintPoint(id, eyeChL, eyeColorL);
+    for (const id of RIGHT_EYE_FULL) paintPoint(id, eyeChR, eyeColorR);
+
+    // Внешний контур губ — цвет по глубине
+    for (const id of LIPS_OUTER) paintPoint(id, '=');
+
+    // Открытый рот: внутренний контур
+    if (jawOpen > 0.1) {
+      const mouthCh = jawOpen > 0.5 ? 'O' : 'o';
+      const mouthColor = jawOpen > 0.5 ? '#ff3300' : '#ff8800';
+      for (const id of LIPS_INNER) paintPoint(id, mouthCh, mouthColor);
+    }
+
+    // Улыбка — дуга
+    if (smile > 0.4 && jawOpen <= 0.15) {
       const pL = landmarks[61], pR = landmarks[291];
       const cL = toCell(pL), cR = toCell(pR);
-      const midX = (cL.cx + cR.cx) / 2;
       const midY = Math.max(cL.cy, cR.cy) + 1;
       for (let x = cL.cx; x <= cR.cx; x++) {
         const t = (x - cL.cx) / Math.max(1, (cR.cx - cL.cx));
-        const y = Math.round(midY - Math.sin(t * Math.PI) * (jawOpen > 0.1 ? 1 : 2) * (smile > 0.6 ? 1.4 : 1));
-        if (x>=0&&x<cols&&y>=0&&y<rows) grid[y*cols + x] = '^';
-      }
-    }
-
-    // --- Контур овала лица ---
-    for (const id of FACE_OVAL) {
-      const p = landmarks[id];
-      const { cx, cy } = toCell(p);
-      if (cx>=0&&cx<cols&&cy>=0&&cy<rows) {
-        // не затираем глаза/рот
-        grid[cy*cols + cx] = '.';
+        const y = Math.round(midY - Math.sin(t * Math.PI) * (smile > 0.6 ? 2 : 1));
+        if (x>=0&&x<cols&&y>=0&&y<rows) {
+          grid[y*cols + x] = '^';
+          colors[y*cols + x] = '#ffee00';
+        }
       }
     }
   }
 
-  // ---------- 7. Рендер символов ----------
+  // ---------- 8. Рендер символов с цветом ----------
   ctx.font = `${CELL}px monospace`;
   ctx.textBaseline = 'top';
-  ctx.fillStyle = '#0f0';
 
   for (let y = 0; y < rows; y++) {
     const py = offY + y * CELL;
     for (let x = 0; x < cols; x++) {
-      const ch = grid[y*cols + x];
+      const i = y * cols + x;
+      const ch = grid[i];
       if (ch === ' ') continue;
       const px = offX + x * CELL;
+      ctx.fillStyle = colors[i];
       ctx.fillText(ch, px, py);
     }
   }
 
-  // ---------- 8. HUD ----------
+  // ---------- 9. HUD ----------
   if (faceData) {
     const bs = {};
     for (const c of faceData.blendshapes.categories) bs[c.categoryName] = c.score;
@@ -272,7 +300,7 @@ function drawAscii() {
   }
 }
 
-// ---------- 9. Цикл ----------
+// ---------- 10. Цикл ----------
 function loop() {
   if (video && video.readyState >= 2 && video.currentTime !== lastTime) {
     lastTime = video.currentTime;
@@ -292,7 +320,7 @@ function loop() {
   requestAnimationFrame(loop);
 }
 
-// ---------- 10. Старт ----------
+// ---------- 11. Старт ----------
 document.getElementById('btn').addEventListener('click', async () => {
   const btn = document.getElementById('btn');
   btn.textContent = 'Загрузка...';
@@ -308,4 +336,4 @@ document.getElementById('btn').addEventListener('click', async () => {
 });
 </script>
 </body>
-  </html>
+</html>
