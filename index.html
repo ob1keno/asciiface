@@ -1,21 +1,311 @@
-<!doctype html>
-<html lang="en">
+<!DOCTYPE html>
+<html lang="ru">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Asciiface</title>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>ASCII Face</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden;font-family:monospace}
+  #canvas{display:block;width:100vw;height:100vh}
+  #hud{
+    position:fixed;left:8px;top:8px;color:#0f0;font-size:11px;
+    text-shadow:0 0 4px #0f0;pointer-events:none;opacity:.8;line-height:1.3
+  }
+  #start{
+    position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+    background:#000;color:#0f0;font-size:18px;z-index:10;text-align:center;padding:20px
+  }
+  #start button{
+    background:#0f0;color:#000;border:none;padding:14px 28px;font-size:16px;
+    font-family:monospace;border-radius:4px
+  }
+</style>
 </head>
 <body>
-  <main>
-    <h1>Asciiface</h1>
-    <pre aria-label="ASCII face">
-  .-"""-.
- / .===. \
- \/6 6\/ 
- (  .-.  )
-  |  _  |
-   \___/
-    </pre>
-  </main>
+<div id="start"><div><p>Нажми, чтобы включить камеру</p><button id="btn">СТАРТ</button></div></div>
+<canvas id="canvas"></canvas>
+<div id="hud"></div>
+
+<script type="importmap">
+{
+  "imports": {
+    "@mediapipe/tasks-vision": "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest"
+  }
+}
+</script>
+
+<script type="module">
+import { FilesetResolver, FaceLandmarker } from "@mediapipe/tasks-vision";
+
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const hud = document.getElementById('hud');
+
+let W, H, CELL;
+const CHARS = " .:-=+*#%@";
+let video, landmarker;
+let lastTime = -1;
+let faceData = null;
+
+// ---------- 1. Размеры ----------
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+  CELL = W < 500 ? 10 : 8;  // крупнее на телефоне
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------- 2. Камера ----------
+async function initCamera() {
+  video = document.createElement('video');
+  video.playsInline = true;
+  video.muted = true;
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { width: { ideal: 480 }, height: { ideal: 640 }, facingMode: 'user' },
+    audio: false
+  });
+  video.srcObject = stream;
+  await video.play();
+}
+
+// ---------- 3. MediaPipe ----------
+async function initLandmarker() {
+  const vision = await FilesetResolver.forVisionTasks(
+    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm"
+  );
+  landmarker = await FaceLandmarker.createFromOptions(vision, {
+    baseOptions: {
+      modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+      delegate: "GPU"
+    },
+    runningMode: "VIDEO",
+    numFaces: 1,
+    outputFaceBlendshapes: true,
+    outputFacialTransformationMatrixes: false
+  });
+}
+
+// ---------- 4. Индексы ключевых точек ----------
+const LEFT_EYE = [33, 133, 159, 145];
+const RIGHT_EYE = [362, 263, 386, 374];
+const MOUTH_OUTER = [61, 291, 0, 17, 13, 14, 78, 308];
+const FACE_OVAL = [10, 338, 297, 332, 284, 251, 389, 356, 454,
+                   323, 361, 288, 397, 365, 379, 378, 400,
+                   377, 152, 148, 176, 149, 150, 136, 172,
+                   58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109];
+
+function smooth(prev, next, k = 0.35) {
+  return prev == null ? next : prev + (next - prev) * k;
+}
+
+// ---------- 5. Отрисовка ASCII ----------
+function drawAscii() {
+  // фон
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, W, H);
+
+  if (!video || video.readyState < 2) return;
+
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw || !vh) return;
+
+  // пропорции: видео 3:4, экран вертикальный
+  const aspect = vw / vh;
+  const screenAspect = W / H;
+  let drawW, drawH;
+  if (screenAspect > aspect) { drawH = H; drawW = H * aspect; }
+  else { drawW = W; drawH = W / aspect; }
+  const offX = (W - drawW) / 2;
+  const offY = (H - drawH) / 2;
+
+  const cols = Math.ceil(drawW / CELL);
+  const rows = Math.ceil(drawH / CELL);
+
+  // временный canvas для выборки пикселей видео
+  if (!drawAscii._tmp) {
+    drawAscii._tmp = document.createElement('canvas');
+    drawAscii._tctx = drawAscii._tmp.getContext('2d', { willReadFrequently: true });
+  }
+  const tmp = drawAscii._tmp;
+  if (tmp.width !== cols || tmp.height !== rows) {
+    tmp.width = cols; tmp.height = rows;
+  }
+  const tctx = drawAscii._tctx;
+  // зеркалим по X (селфи)
+  tctx.save();
+  tctx.scale(-1, 1);
+  tctx.drawImage(video, -cols, 0, cols, rows);
+  tctx.restore();
+
+  const img = tctx.getImageData(0, 0, cols, rows).data;
+
+  // готовим матрицу символов
+  const grid = new Array(rows * cols);
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < cols; x++) {
+      const i = (y * cols + x) * 4;
+      const r = img[i], g = img[i+1], b = img[i+2];
+      const lum = (0.299*r + 0.587*g + 0.114*b) / 255;
+      const idx = Math.min(CHARS.length - 1, Math.floor(lum * CHARS.length));
+      grid[y * cols + x] = CHARS[idx];
+    }
+  }
+
+  // ---------- 6. Замена глаз / рта / овала ----------
+  if (faceData) {
+    const { landmarks, blendshapes } = faceData;
+
+    // blendshapes
+    const bs = {};
+    for (const c of blendshapes.categories) bs[c.categoryName] = c.score;
+
+    const jawOpen   = bs.jawOpen   || 0;
+    const blinkL    = bs.eyeBlinkLeft  || 0;
+    const blinkR    = bs.eyeBlinkRight || 0;
+    const smile     = (bs.mouthSmileLeft || 0 + bs.mouthSmileRight || 0) / 2;
+
+    // переводим нормализованные координаты в индексы сетки
+    // ВАЖНО: landmarks уже в системе исходного видео (не зеркального), а сетка зеркальна — поэтому x → 1-x
+    const toCell = (p) => {
+      const nx = 1 - p.x;         // зеркало
+      const ny = p.y;
+      return {
+        cx: Math.floor(nx * cols),
+        cy: Math.floor(ny * rows)
+      };
+    };
+
+    // --- Глаза ---
+    function paintEye(ids, blink) {
+      let minX=1e9, maxX=-1e9, minY=1e9, maxY=-1e9;
+      for (const id of ids) {
+        const p = landmarks[id];
+        const { cx, cy } = toCell(p);
+        minX = Math.min(minX, cx); maxX = Math.max(maxX, cx);
+        minY = Math.min(minY, cy); maxY = Math.max(maxY, cy);
+      }
+      const w = Math.max(1, maxX - minX);
+      const h = Math.max(1, maxY - minY);
+      const ch = blink > 0.5 ? '-' : '@';
+      for (let y = minY; y <= maxY; y++) {
+        for (let x = minX; x <= maxX; x++) {
+          if (x<0||x>=cols||y<0||y>=rows) continue;
+          // простая форма ромба
+          const dx = Math.abs(x - (minX + maxX) / 2) / (w/2 + 0.001);
+          const dy = Math.abs(y - (minY + maxY) / 2) / (h/2 + 0.001);
+          if (dx + dy <= 1.1) grid[y*cols + x] = ch;
+        }
+      }
+    }
+    paintEye(LEFT_EYE,  blinkL);
+    paintEye(RIGHT_EYE, blinkR);
+
+    // --- Рот ---
+    if (jawOpen > 0.15) {
+      let minX=1e9, maxX=-1e9, minY=1e9, maxY=-1e9;
+      for (const id of MOUTH_OUTER) {
+        const p = landmarks[id];
+        const { cx, cy } = toCell(p);
+        minX = Math.min(minX, cx); maxX = Math.max(maxX, cx);
+        minY = Math.min(minY, cy); maxY = Math.max(maxY, cy);
+      }
+      const w = maxX - minX, h = maxY - minY;
+      for (let y = minY; y <= maxY; y++) {
+        for (let x = minX; x <= maxX; x++) {
+          if (x<0||x>=cols||y<0||y>=rows) continue;
+          const dx = Math.abs(x - (minX+maxX)/2) / (w/2+0.001);
+          const dy = Math.abs(y - (minY+maxY)/2) / (h/2+0.001);
+          if (dx + dy <= 1.0) {
+            // открытый рот: символ зависит от степени открытия
+            grid[y*cols + x] = jawOpen > 0.6 ? 'O' : 'o';
+          }
+        }
+      }
+    } else if (smile > 0.4) {
+      // улыбка — рисуем дугу
+      const pL = landmarks[61], pR = landmarks[291];
+      const cL = toCell(pL), cR = toCell(pR);
+      const midX = (cL.cx + cR.cx) / 2;
+      const midY = Math.max(cL.cy, cR.cy) + 1;
+      for (let x = cL.cx; x <= cR.cx; x++) {
+        const t = (x - cL.cx) / Math.max(1, (cR.cx - cL.cx));
+        const y = Math.round(midY - Math.sin(t * Math.PI) * (jawOpen > 0.1 ? 1 : 2) * (smile > 0.6 ? 1.4 : 1));
+        if (x>=0&&x<cols&&y>=0&&y<rows) grid[y*cols + x] = '^';
+      }
+    }
+
+    // --- Контур овала лица ---
+    for (const id of FACE_OVAL) {
+      const p = landmarks[id];
+      const { cx, cy } = toCell(p);
+      if (cx>=0&&cx<cols&&cy>=0&&cy<rows) {
+        // не затираем глаза/рот
+        grid[cy*cols + cx] = '.';
+      }
+    }
+  }
+
+  // ---------- 7. Рендер символов ----------
+  ctx.font = `${CELL}px monospace`;
+  ctx.textBaseline = 'top';
+  ctx.fillStyle = '#0f0';
+
+  for (let y = 0; y < rows; y++) {
+    const py = offY + y * CELL;
+    for (let x = 0; x < cols; x++) {
+      const ch = grid[y*cols + x];
+      if (ch === ' ') continue;
+      const px = offX + x * CELL;
+      ctx.fillText(ch, px, py);
+    }
+  }
+
+  // ---------- 8. HUD ----------
+  if (faceData) {
+    const bs = {};
+    for (const c of faceData.blendshapes.categories) bs[c.categoryName] = c.score;
+    hud.textContent =
+      `jaw:${(bs.jawOpen||0).toFixed(2)} ` +
+      `blink:${((bs.eyeBlinkLeft||0)).toFixed(2)}/${((bs.eyeBlinkRight||0)).toFixed(2)} ` +
+      `smile:${((bs.mouthSmileLeft||0)).toFixed(2)}`;
+  }
+}
+
+// ---------- 9. Цикл ----------
+function loop() {
+  if (video && video.readyState >= 2 && video.currentTime !== lastTime) {
+    lastTime = video.currentTime;
+    try {
+      const res = landmarker.detectForVideo(video, performance.now());
+      if (res.faceLandmarks && res.faceLandmarks.length > 0) {
+        faceData = {
+          landmarks: res.faceLandmarks[0],
+          blendshapes: res.faceBlendshapes[0]
+        };
+      } else {
+        faceData = null;
+      }
+    } catch (e) { /* пропускаем кадр */ }
+  }
+  drawAscii();
+  requestAnimationFrame(loop);
+}
+
+// ---------- 10. Старт ----------
+document.getElementById('btn').addEventListener('click', async () => {
+  const btn = document.getElementById('btn');
+  btn.textContent = 'Загрузка...';
+  try {
+    await initCamera();
+    await initLandmarker();
+    document.getElementById('start').style.display = 'none';
+    loop();
+  } catch (e) {
+    alert('Ошибка: ' + e.message + '\n\nНужен HTTPS и разрешение на камеру.');
+    btn.textContent = 'ПОВТОРИТЬ';
+  }
+});
+</script>
 </body>
-</html>
+  </html>
