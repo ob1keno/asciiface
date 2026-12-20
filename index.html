@@ -20,12 +20,20 @@
     background:#0f0;color:#000;border:none;padding:14px 28px;font-size:16px;
     font-family:monospace;border-radius:4px
   }
+  #controls{position:fixed;bottom:12px;left:50%;transform:translateX(-50%);z-index:6;display:flex;gap:6px;align-items:center;padding:8px;background:#071013dd;border:1px solid #33565b;border-radius:8px;color:#a9d6d0;font-size:12px;max-width:calc(100vw - 24px);box-sizing:border-box;flex-wrap:wrap;justify-content:center}
+  #controls button{background:#101d21;color:#c1e4df;border:1px solid #35565c;border-radius:4px;padding:7px 8px;font:12px monospace;cursor:pointer}
+  #controls button[aria-pressed="true"]{border-color:#8dfacb;color:#8dfacb;background:#17332c}
+  #controls input{width:75px;accent-color:#8dfacb;vertical-align:middle}
 </style>
 </head>
 <body>
 <div id="start"><div><p>Нажми, чтобы включить камеру</p><button id="btn">СТАРТ</button></div></div>
 <canvas id="canvas"></canvas>
 <div id="hud"></div>
+<div id="controls" hidden style="display:none">
+  <button data-mode="smoke" aria-pressed="true">Дым</button><button data-mode="fire" aria-pressed="false">Огонь</button><button data-mode="dust" aria-pressed="false">Пыль</button><button data-mode="classic" aria-pressed="false">ASCII</button>
+  <label>Рассеивание <input id="strength" type="range" min="0" max="1.5" step="0.05" value="1" aria-label="Интенсивность частиц"></label>
+</div>
 
 <script type="importmap">
 {
@@ -38,6 +46,8 @@
 <script type="module">
 import { FilesetResolver, FaceLandmarker } from "@mediapipe/tasks-vision";
 
+import { ParticleFace } from './particles.js';
+
 const canvas = document.getElementById('canvas');
 const ctx = canvas.getContext('2d');
 const hud = document.getElementById('hud');
@@ -48,6 +58,22 @@ let video, landmarker;
 let lastTime = -1;
 let faceData = null;
 let frameCount = 0;
+let fps = 0;
+let fpsTime = 0;
+let fpsFrames = 0;
+let lastFrame = 0;
+let mode = 'smoke';
+const engine = new ParticleFace(FaceLandmarker.FACE_LANDMARKS_TESSELATION);
+const strength = document.getElementById('strength');
+const controls = document.getElementById('controls');
+controls.addEventListener('click', event => {
+  const button = event.target.closest('[data-mode]');
+  if (!button) return;
+  mode = button.dataset.mode;
+  if (mode !== 'classic') engine.mode = mode;
+  engine.clear();
+  for (const item of controls.querySelectorAll('[data-mode]')) item.setAttribute('aria-pressed', String(item === button));
+});
 
 // ---------- 1. Размеры ----------
 function resize() {
@@ -331,14 +357,22 @@ function drawAscii() {
       `jaw:${(bs.jawOpen||0).toFixed(2)} ` +
       `blink:${((bs.eyeBlinkLeft||0)).toFixed(2)}/${((bs.eyeBlinkRight||0)).toFixed(2)} ` +
       `smile:${((bs.mouthSmileLeft||0)).toFixed(2)} ` +
-      `fps:${frameCount}`;
+      `fps:${fps}`;
   }
 }
 
 // ---------- 10. Цикл ----------
-let fpsTimer = 0;
-function loop() {
+
+function loop(now = performance.now()) {
   frameCount++;
+  fpsFrames++;
+  if (now - fpsTime >= 1000) {
+    fps = Math.round(fpsFrames * 1000 / (now - fpsTime));
+    fpsFrames = 0;
+    fpsTime = now;
+  }
+  const dt = lastFrame ? Math.min(0.05, (now - lastFrame) / 1000) : 1 / 60;
+  lastFrame = now;
 
   // Детект раз в 2 кадра
   if (video && video.readyState >= 2 && video.currentTime !== lastTime && (frameCount % 2 === 0)) {
@@ -353,10 +387,16 @@ function loop() {
       } else {
         faceData = null;
       }
+      engine.update(faceData?.landmarks, faceData?.blendshapes, now);
     } catch (e) { /* пропускаем кадр */ }
   }
 
-  drawAscii();
+  if (mode === 'classic') {
+    drawAscii();
+  } else {
+    engine.draw(ctx, W, H, video, dt, now, Number(strength.value));
+    hud.textContent = faceData ? `${mode.toUpperCase()} · ${fps} FPS · ${engine.particles.length} particles` : 'Поместите лицо в кадр';
+  }
   requestAnimationFrame(loop);
 }
 
@@ -364,16 +404,22 @@ function loop() {
 document.getElementById('btn').addEventListener('click', async () => {
   const btn = document.getElementById('btn');
   btn.textContent = 'Загрузка...';
+  btn.disabled = true;
   try {
     await initCamera();
     await initLandmarker();
     document.getElementById('start').style.display = 'none';
+    controls.hidden = false;
+    controls.style.display = 'flex';
+    fpsTime = performance.now();
     // сброс счётчиков
     frameCount = 0;
     lastTime = -1;
     loop();
   } catch (e) {
     alert('Ошибка: ' + e.message + '\n\nНужен HTTPS и разрешение на камеру.');
+    video?.srcObject?.getTracks().forEach(track => track.stop());
+    btn.disabled = false;
     btn.textContent = 'ПОВТОРИТЬ';
   }
 });
