@@ -31,7 +31,7 @@
 <canvas id="canvas"></canvas>
 <div id="hud"></div>
 <div id="controls" hidden style="display:none">
-  <button data-mode="smoke" aria-pressed="true">Дым</button><button data-mode="fire" aria-pressed="false">Огонь</button><button data-mode="dust" aria-pressed="false">Пыль</button><button data-mode="classic" aria-pressed="false">ASCII</button>
+  <button data-mode="smoke" aria-pressed="true">Дым</button><button data-mode="fire" aria-pressed="false">Огонь</button><button data-mode="dust" aria-pressed="false">Пыль</button><button data-mode="particles" aria-pressed="false">Частицы</button><button data-mode="classic" aria-pressed="false">ASCII</button>
   <label>Рассеивание <input id="strength" type="range" min="0" max="1.5" step="0.05" value="1" aria-label="Интенсивность частиц"></label>
 </div>
 
@@ -47,6 +47,7 @@
 import { FilesetResolver, FaceLandmarker } from "@mediapipe/tasks-vision";
 
 import { ParticleFace } from './particles.js';
+import { FluidFace } from './fluid.js';
 
 const canvas = document.getElementById('canvas');
 const ctx = canvas.getContext('2d');
@@ -64,14 +65,17 @@ let fpsFrames = 0;
 let lastFrame = 0;
 let mode = 'smoke';
 const engine = new ParticleFace(FaceLandmarker.FACE_LANDMARKS_TESSELATION);
+const fluid = new FluidFace(engine);
+let lastDetectionAt = 0;
 const strength = document.getElementById('strength');
 const controls = document.getElementById('controls');
 controls.addEventListener('click', event => {
   const button = event.target.closest('[data-mode]');
   if (!button) return;
   mode = button.dataset.mode;
-  if (mode !== 'classic') engine.mode = mode;
+  if (['smoke', 'fire', 'dust'].includes(mode)) fluid.mode = mode;
   engine.clear();
+  fluid.clear();
   for (const item of controls.querySelectorAll('[data-mode]')) item.setAttribute('aria-pressed', String(item === button));
 });
 
@@ -106,7 +110,7 @@ async function initLandmarker() {
   landmarker = await FaceLandmarker.createFromOptions(vision, {
     baseOptions: {
       modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
-      delegate: "GPU"
+      delegate: "CPU"
     },
     runningMode: "VIDEO",
     numFaces: 1,
@@ -375,8 +379,9 @@ function loop(now = performance.now()) {
   lastFrame = now;
 
   // Детект раз в 2 кадра
-  if (video && video.readyState >= 2 && video.currentTime !== lastTime && (frameCount % 2 === 0)) {
+  if (video && video.readyState >= 2 && video.currentTime !== lastTime && now - lastDetectionAt >= 65) {
     lastTime = video.currentTime;
+    lastDetectionAt = now;
     try {
       const res = landmarker.detectForVideo(video, performance.now());
       if (res.faceLandmarks && res.faceLandmarks.length > 0) {
@@ -393,9 +398,12 @@ function loop(now = performance.now()) {
 
   if (mode === 'classic') {
     drawAscii();
-  } else {
+  } else if (mode === 'particles') {
     engine.draw(ctx, W, H, video, dt, now, Number(strength.value));
-    hud.textContent = faceData ? `${mode.toUpperCase()} · ${fps} FPS · ${engine.particles.length} particles` : 'Поместите лицо в кадр';
+    hud.textContent = faceData ? `PARTICLES · ${fps} FPS · ${engine.particles.length}` : 'Поместите лицо в кадр';
+  } else {
+    fluid.draw(ctx, W, H, video, dt, now, Number(strength.value));
+    hud.textContent = faceData ? `${mode.toUpperCase()} · CPU FLUID · ${fluid.grid.width}×${fluid.grid.height} · ${fps} FPS` : 'Поместите лицо в кадр';
   }
   requestAnimationFrame(loop);
 }
